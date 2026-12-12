@@ -69,10 +69,20 @@ export function createInMemoryVelocityTracker({
   const hits = new Map();
 
   return {
+    windowMs,
+    burstThreshold,
     record(key, nowMs) {
+      // Keep keys in last-seen order so a new request can retire idle routes
+      // without scanning active keys or scheduling a background timer.
+      for (const [oldestKey, times] of hits) {
+        if (nowMs - times.at(-1) <= windowMs) break;
+        hits.delete(oldestKey);
+      }
+
       const timestamps = hits.get(key) || [];
       const active = timestamps.filter((ts) => nowMs - ts <= windowMs);
       active.push(nowMs);
+      hits.delete(key);
       hits.set(key, active);
 
       return {
@@ -80,13 +90,16 @@ export function createInMemoryVelocityTracker({
         burstDetected: active.length >= burstThreshold,
       };
     },
+    clear() {
+      hits.clear();
+    },
   };
 }
 
 export function createLocalEvaluator({
-  velocityTracker = createInMemoryVelocityTracker(),
+  velocityTracker,
   now = () => Date.now(),
-  burstThreshold = 5,
+  burstThreshold = velocityTracker?.burstThreshold ?? 5,
 } = {}) {
   return function evaluate(currentEvents) {
     const hits = [];

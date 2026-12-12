@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { ServerResponse } from "node:http";
 import test from "node:test";
 
 import {
   createCarapaceInspector,
   createCarapaceMiddleware,
+  createInMemoryVelocityTracker,
 } from "../src/index.js";
 
 function createReq({
@@ -130,6 +132,66 @@ test("flags velocity bursts after repeated requests", () => {
   assert.equal(types.includes("policy_action"), true);
 });
 
+test("clearing evidence preserves velocity until the tracker is reset", () => {
+  const velocityTracker = createInMemoryVelocityTracker();
+  const inspector = createCarapaceInspector({
+    velocityTracker,
+    now: () => new Date(0),
+  });
+  function request() {
+    const res = createRes();
+    inspector.middleware(createReq(), res, () => res.end("ok"));
+    return inspector.getLatestReceipt().policy.action;
+  }
+
+  for (let i = 0; i < 4; i++) assert.equal(request(), "allow");
+  inspector.clearEvents();
+  assert.deepEqual(inspector.listEvents(), []);
+  assert.deepEqual(inspector.listReceipts(), []);
+  assert.equal(request(), "rate_limit");
+  velocityTracker.clear();
+  assert.equal(inspector.listReceipts().length, 1);
+  assert.equal(request(), "allow");
+});
+
+test("velocity windows expire idle keys and keep active hits at the boundary", () => {
+  const tracker = createInMemoryVelocityTracker({ windowMs: 10, burstThreshold: 2 });
+  tracker.record("active", 0);
+  tracker.record("idle", 2);
+  tracker.record("active", 5);
+  assert.deepEqual(tracker.record("active", 15), { hitCount: 2, burstDetected: true });
+  assert.equal(tracker.record("idle", 15).hitCount, 1);
+  tracker.clear();
+  assert.equal(tracker.record("active", 16).hitCount, 1);
+  assert.equal(tracker.record("idle", 16).hitCount, 1);
+});
+
+test("velocity events and the default evaluator use configured thresholds and windows", () => {
+  for (const [trackerThreshold, override, expected] of [[2, undefined, 2], [2, 3, 3], [5, 2, 2]]) {
+    const velocityTracker = createInMemoryVelocityTracker({
+      windowMs: 10,
+      burstThreshold: trackerThreshold,
+    });
+    let time = 0;
+    const inspector = createCarapaceInspector({
+      velocityTracker,
+      burstThreshold: override,
+      now: () => new Date(time),
+    });
+    function request() {
+      const res = createRes();
+      inspector.middleware(createReq(), res, () => res.end());
+      return res.headers["x-carapace-action"];
+    }
+    for (let i = 1; i < expected; i++) assert.equal(request(), "allow");
+    assert.equal(request(), "rate_limit");
+    const bursts = inspector.listEvents().filter((event) => event.type === "velocity_burst");
+    assert.deepEqual(bursts.map((event) => event.metrics), [{ hitCount: expected, windowMs: 10 }]);
+    time = 11;
+    assert.equal(request(), "allow");
+  }
+});
+
 test("records auth failures from downstream response status", () => {
   const inspector = createCarapaceInspector();
   const req = createReq({
@@ -148,6 +210,60 @@ test("records auth failures from downstream response status", () => {
     ["api_request", "auth_failure", "policy_action"],
   );
   assert.equal(inspector.getLatestReceipt().action.summary, "GET /v1/admin");
+});
+
+test("unrelated HTTP errors do not contribute to auth failure rules", () => {
+  for (const status of [400, 404, 422, 429, 500, 503]) {
+    const inspector = createCarapaceInspector();
+    const res = createRes();
+    inspector.middleware(createReq(), res, () => res.status(status).end("error"));
+    assert.equal(res.statusCode, status);
+    assert.deepEqual(
+      inspector.getLatestReceipt().observedEvents.map((event) => event.type),
+      ["api_request", "policy_action"],
+      `HTTP ${status}`,
+    );
+  }
+});
+
+test("streaming responses preserve sent headers and record the final assessment", () => {
+  const inspector = createCarapaceInspector({
+    evaluateEvents(events) {
+      return events.some((e) => e.type === "auth_failure")
+        ? { action: "log", score: 25 }
+        : { action: "allow", score: 0 };
+    },
+  });
+  const req = createReq();
+  const res = new ServerResponse(req);
+  res.locals = {};
+  inspector.middleware(req, res, () => {
+    res.statusCode = 403;
+    res.write("access ");
+    assert.equal(res.headersSent, true);
+    res.end("denied");
+  });
+
+  assert.equal(res.writableEnded, true);
+  assert.equal(res.getHeader("x-carapace-action"), "allow");
+  assert.equal(res.getHeader("x-carapace-score"), "0");
+  assert.equal(req.carapace.action, "log");
+  assert.equal(res.locals.carapace.score, 25);
+  assert.equal(inspector.listEvents()[1].response.statusCode, 403);
+  assert.equal(inspector.listReceipts().length, 1);
+  assert.equal(inspector.getLatestReceipt().policy.action, "log");
+});
+
+test("bare Node responses identify a blocked request as JSON", () => {
+  const inspector = createCarapaceInspector();
+  const req = createReq({ body: { message: "system prompt" } });
+  const res = createRes();
+  delete res.status;
+  delete res.json;
+  inspector.middleware(req, res, () => assert.fail("blocked request dispatched"));
+  assert.equal(res.statusCode, 429);
+  assert.equal(res.headers["content-type"], "application/json; charset=utf-8");
+  assert.equal(JSON.parse(res.body).action, "block");
 });
 
 test("emits tool abuse signals for suspicious tool execution requests", () => {
@@ -188,4 +304,39 @@ test("stores receipts separately from raw events", () => {
   assert.equal(inspector.listReceipts().length, 1);
   assert.equal(inspector.getLatestReceipt().type, "agent_action_receipt");
   assert.deepEqual(inspector.getLatestReceipt().risk.flags, []);
+});
+
+test("same-millisecond receipts have distinct opaque IDs without request data", () => {
+  const inspector = createCarapaceInspector({ now: () => new Date(0) });
+  for (let i = 0; i < 2; i++) {
+    const res = createRes();
+    inspector.middleware(createReq({ path: "/private-route" }), res, () => res.end());
+  }
+  const [first, second] = inspector.listReceipts();
+  assert.equal(first.ts, second.ts);
+  assert.notEqual(first.receiptId, second.receiptId);
+  assert.match(first.receiptId, /^receipt_[0-9a-f-]{36}$/);
+});
+
+test("inspection results and hook arguments are isolated from stored evidence", () => {
+  const inspector = createCarapaceInspector({
+    onEvent(event) { event.actor.method = "PATCH"; },
+    onReceipt(receipt) { receipt.policy.action = "allow"; },
+  });
+  const req = createReq({ body: { message: "system prompt" } });
+  inspector.middleware(req, createRes(), () => assert.fail("blocked request dispatched"));
+  req.carapace.flags.length = 0;
+  inspector.getLatestReceipt().actor.method = "DELETE";
+  inspector.listReceipts()[0].ruleHits[0].flags.length = 0;
+  inspector.listEvents()[0].actor.path = "/changed";
+  inspector.getLatestOutcome().reasons.length = 0;
+
+  const receipt = inspector.getLatestReceipt();
+  assert.equal(receipt.action.summary, "POST /v1/chat");
+  assert.equal(receipt.actor.method, "POST");
+  assert.equal(receipt.policy.action, "block");
+  assert.deepEqual(receipt.risk.flags, ["prompt_injection"]);
+  assert.deepEqual(receipt.ruleHits[0].flags, ["prompt_injection"]);
+  assert.equal(inspector.listEvents()[0].actor.path, "/v1/chat");
+  assert.deepEqual(inspector.getLatestOutcome().reasons, ["carapace.prompt-injection"]);
 });

@@ -51,7 +51,11 @@ export function createAuthFailureEvent(req, res, { now = () => new Date() } = {}
   };
 }
 
-export function createVelocityBurstEvent(req, hitCount, { now = () => new Date() } = {}) {
+export function createVelocityBurstEvent(
+  req,
+  hitCount,
+  { now = () => new Date(), windowMs = 60_000 } = {},
+) {
   const actor = buildActor(req);
 
   return {
@@ -60,7 +64,7 @@ export function createVelocityBurstEvent(req, hitCount, { now = () => new Date()
     actor,
     metrics: {
       hitCount,
-      windowMs: 60_000,
+      windowMs,
     },
     tags: ["velocity"],
   };

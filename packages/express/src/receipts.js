@@ -1,17 +1,4 @@
-function receiptIdFrom({ actor, ts }) {
-  const actorPart = [
-    actor?.ip || "unknown",
-    actor?.method || "GET",
-    actor?.path || "/",
-  ]
-    .join(":")
-    .replace(/[^a-zA-Z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .toLowerCase();
-  const tsPart = ts.replace(/[^0-9]/g, "");
-
-  return `receipt_${tsPart}_${actorPart || "unknown"}`;
-}
+import { randomUUID } from "node:crypto";
 
 function summarizeAction(actor) {
   const method = actor?.method || "GET";
@@ -50,7 +37,7 @@ export function createAgentActionReceipt({
 
   return {
     type: "agent_action_receipt",
-    receiptId: receiptIdFrom({ actor, ts }),
+    receiptId: `receipt_${randomUUID()}`,
     ts,
     actor,
     action: {

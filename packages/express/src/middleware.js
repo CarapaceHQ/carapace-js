@@ -20,6 +20,8 @@ import { createAgentActionReceipt } from "./receipts.js";
 import { createEventStore } from "./store.js";
 
 function setHeader(res, name, value) {
+  if (res.headersSent) return;
+
   if (typeof res.setHeader === "function") {
     res.setHeader(name, value);
     return;
@@ -38,6 +40,7 @@ function sendBlocked(res, body) {
 
   res.statusCode = 429;
   if (typeof res.end === "function") {
+    setHeader(res, "content-type", "application/json; charset=utf-8");
     res.end(JSON.stringify(body));
   }
 }
@@ -53,10 +56,11 @@ function normalizeOutcome(outcome = {}) {
 }
 
 function attachOutcome(req, res, outcome, { policyHeader, scoreHeader }) {
-  req.carapace = outcome;
+  // Keep the host's request context separate from the decision used for evidence.
+  req.carapace = structuredClone(outcome);
 
   if (res.locals && typeof res.locals === "object") {
-    res.locals.carapace = outcome;
+    res.locals.carapace = req.carapace;
   }
 
   setHeader(res, policyHeader, outcome.action);
@@ -65,26 +69,26 @@ function attachOutcome(req, res, outcome, { policyHeader, scoreHeader }) {
 
 export function createCarapaceMiddleware({
   onEvent,
-  evaluateEvents = createLocalEvaluator(),
+  velocityTracker = createInMemoryVelocityTracker(),
+  burstThreshold = velocityTracker.burstThreshold ?? 5,
+  evaluateEvents = createLocalEvaluator({ burstThreshold }),
   now = () => new Date(),
   policyHeader = DEFAULT_POLICY_HEADER,
   scoreHeader = DEFAULT_SCORE_HEADER,
   eventStore = createEventStore(),
   receiptStore = createEventStore(),
-  velocityTracker = createInMemoryVelocityTracker(),
-  burstThreshold = 5,
   onReceipt,
 } = {}) {
   const emit = (event) => {
     eventStore.add(event);
     if (onEvent) {
-      onEvent(event);
+      onEvent(structuredClone(event));
     }
   };
   const emitReceipt = (receipt) => {
     receiptStore.add(receipt);
     if (onReceipt) {
-      onReceipt(receipt);
+      onReceipt(structuredClone(receipt));
     }
   };
 
@@ -100,7 +104,10 @@ export function createCarapaceMiddleware({
     const toolAbuse = detectToolAbuse(req);
 
     if (velocity.hitCount >= burstThreshold) {
-      currentEvents.push(createVelocityBurstEvent(req, velocity.hitCount, { now }));
+      currentEvents.push(createVelocityBurstEvent(req, velocity.hitCount, {
+        now,
+        windowMs: velocityTracker.windowMs,
+      }));
     }
 
     if (injectionPattern) {
@@ -155,7 +162,7 @@ export function createCarapaceMiddleware({
           finalized = true;
 
           const responseEvents = [];
-          if (res.statusCode >= 401) {
+          if (res.statusCode === 401 || res.statusCode === 403) {
             responseEvents.push(createAuthFailureEvent(req, res, { now }));
           }
 
@@ -207,7 +214,7 @@ export function createCarapaceInspector(options = {}) {
   return {
     middleware,
     listEvents() {
-      return eventStore.list();
+      return structuredClone(eventStore.list());
     },
     clearEvents() {
       eventStore.clear();
@@ -218,13 +225,13 @@ export function createCarapaceInspector(options = {}) {
         .list()
         .filter((event) => event.type === "policy_action");
 
-      return policyActions.at(-1)?.policy || null;
+      return structuredClone(policyActions.at(-1)?.policy ?? null);
     },
     listReceipts() {
-      return receiptStore.list();
+      return structuredClone(receiptStore.list());
     },
     getLatestReceipt() {
-      return receiptStore.list().at(-1) || null;
+      return structuredClone(receiptStore.list().at(-1) ?? null);
     },
   };
 }
