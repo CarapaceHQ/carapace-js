@@ -100,3 +100,7 @@ From the `carapace-js` repository root, before publishing a release candidate:
 npm test
 npm pack --dry-run --workspace @carapacehq/express
 ```
+
+## License
+
+The original middleware code and examples use the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`). Carapace reserves its logos and other brand artwork. See the [repository license section](https://github.com/CarapaceHQ/carapace-js#license).
